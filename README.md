@@ -112,6 +112,14 @@ The module has a few configuration options:
       <td>Show average energy consumption, battery state of health and usable battery capacity.<br /><br /><strong>Default: </strong><code>true</code></td>
     </tr>
     <tr>
+      <td><code>consumptionSource</code></td>
+      <td><code>"auto"</code>: use BMW&#39;s average consumption when it is valid, otherwise calculate it. <code>"calculated"</code>: always calculate. Some models (e.g. iX3 Neue Klasse) send the placeholder <code>999.99976</code> instead of a value.<br /><br /><strong>Default: </strong><code>"auto"</code></td>
+    </tr>
+    <tr>
+      <td><code>consumptionWindowKm / consumptionMinKm</code></td>
+      <td>Calculated average = SoC drop &times; usable battery capacity / km driven, over the last <code>consumptionWindowKm</code> km; shown once <code>consumptionMinKm</code> km are collected. Charging and parked battery drain are excluded. Marked "calc." on the mirror.<br /><br /><strong>Default: </strong><code>300 / 20</code></td>
+    </tr>
+    <tr>
       <td><code>showCharging</code></td>
       <td>While plugged in: charging power (kW), AC/DC, current → target SoC, estimated end time (ETA), remaining time, AC voltage/current.<br /><br /><strong>Default: </strong><code>true</code></td>
     </tr>
@@ -144,6 +152,10 @@ The module has a few configuration options:
       <td>Minutes between tyre-diagnosis calls (cached like above).<br /><br /><strong>Default: </strong><code>720</code></td>
     </tr>
     <tr>
+      <td><code>caFile</code></td>
+      <td>Optional path to an extra PEM file with root certificates to trust for the BMW servers. The module already ships an up-to-date Mozilla bundle in <code>certs/cacert.pem</code> and also uses <code>/etc/ssl/certs/ca-certificates.crt</code>.<br /><br /><strong>Default: </strong><code>undefined</code></td>
+    </tr>
+    <tr>
       <td><code>scope</code></td>
       <td>OAuth scopes requested at login. Add <code>cardata:streaming:read</code> only if "CarData Stream" is enabled for your client ID.<br /><br /><strong>Default: </strong><code>"authenticate_user openid cardata:api:read"</code></td>
     </tr>
@@ -159,8 +171,14 @@ With the default settings the module uses about 30 of the 50 daily CarData API c
 The data container is re-created automatically when the list of requested data points changes (its name contains a hash of the list).
 Not available via the CarData API: battery temperature, and an explicit charging end time (the ETA is computed from the remaining charging time).
 
+### TLS certificates on older Node versions
+
+MagicMirror 2.9.x runs on Electron 3 / Node 10, whose built-in list of root certificates dates from 2018. When BMW moves a server to a newer root CA, every request fails with <code>self signed certificate in certificate chain</code> (seen for <code>api-cardata.bmwgroup.com</code> from 3 December 2026). The module therefore verifies BMW's servers against <code>certs/cacert.pem</code> (Mozilla CA bundle, MPL-2.0) plus the OS bundle. To refresh it, replace the file with <a href="https://curl.se/ca/cacert.pem">curl.se/ca/cacert.pem</a>. Connection errors are shown on the mirror.
+
 ## Changelog
 
+**2026-12-06** Fix "no data" since 3 Dec 2026: TLS error <code>self signed certificate in certificate chain</code> on old Node. Ship an up-to-date Mozilla CA bundle and use it for all BMW requests; show connection errors on the mirror.<br />
+**2026-11-20** Fix average consumption showing 999.99 kWh/100km: BMW's "not available" placeholder is now ignored and the average is calculated from SoC and mileage instead.<br />
 **2026-11-18** Extended EV telemetry panel: average consumption, battery health/capacity, live charging (kW, AC/DC, target, ETA), last charging session (charging history endpoint), last trip, tyre pressures/temperatures and tyre wear (tyre diagnosis endpoint). Automatic container migration and on-disk cache for rate-limited endpoints.<br />
 **2026-11-17** EV support (tested target: BMW iX3 Neue Klasse): battery SoC, charging/plug status and EV descriptors; per-login PKCE; null-safe parsing; compatibility with older MagicMirror (2.9.x / Node 10, falls back to node-fetch and console logging). For electric cars set <code>showFuelRange: false</code>. Login now requests only <code>cardata:api:read</code> by default (optional <code>scope</code> config to override), so a client ID without "CarData Stream" enabled works.<br />
 **2024-12-24** Pushed first version which fully works for my car.<br />

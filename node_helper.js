@@ -19,7 +19,47 @@ try {
   Log = console;
 }
 
-const fetchFn = (typeof fetch === "function") ? fetch : require("node-fetch");
+const usingNodeFetch = (typeof fetch !== "function");
+const fetchFn = usingNodeFetch ? require("node-fetch") : fetch;
+const https = require("https");
+
+// Old Node versions (e.g. Node 10 in MagicMirror 2.9 / Electron 3) carry a 2018 root-certificate list.
+// When BMW moves its servers to a newer root CA, TLS fails with "self signed certificate in certificate chain".
+// We therefore verify BMW's servers against an up-to-date Mozilla bundle shipped with the module
+// (certs/cacert.pem), plus the OS bundle and an optional user-supplied file (config option caFile).
+const caCandidates = [path.join(__dirname, 'certs', 'cacert.pem'), '/etc/ssl/certs/ca-certificates.crt'];
+var tlsAgent = null;
+var lastApiError = null;
+
+function buildTlsAgent(extraCaFile) {
+  if (!usingNodeFetch) return null; // built-in fetch (Node 18+) has a current root store
+  const files = extraCaFile ? caCandidates.concat([extraCaFile]) : caCandidates;
+  let ca = '', used = [];
+  files.forEach(function (f) {
+    try {
+      if (fs.existsSync(f)) { ca += fs.readFileSync(f, 'utf8') + '\n'; used.push(f); }
+    } catch (e) {
+      log(0, 'could not read CA file ' + f + ': ' + e.message);
+    }
+  });
+  if (!ca) {
+    log(0, 'no CA bundle found, using Node default root certificates');
+    return null;
+  }
+  try {
+    const agent = new https.Agent({ca: ca});
+    log(1, 'TLS: verifying BMW servers with CA bundle(s): ' + used.join(', '));
+    return agent;
+  } catch (e) {
+    log(0, 'could not load CA bundle(s), using Node default root certificates: ' + e.message);
+    return null;
+  }
+}
+
+function fetchOptions(opts) {
+  if (tlsAgent) opts.agent = tlsAgent;
+  return opts;
+}
 
 var loggingLevel = 0; // 0: critical, 1: normal, 2: detailed
 
@@ -117,6 +157,7 @@ function saveSession(self) {
 module.exports = NodeHelper.create({
   start: function () {
     log(0, "Starting node_helper for module: " + this.name);
+    tlsAgent = buildTlsAgent();
     this.sessionInfo = {};
     this.config = {};
     this.bmwInfo = {};
@@ -149,6 +190,8 @@ module.exports = NodeHelper.create({
       self.config[vin] = payload;
       if (payload.loggingLevel !== undefined)
         loggingLevel = payload.loggingLevel;
+      if (payload.caFile)
+        tlsAgent = buildTlsAgent(payload.caFile);
       if (self.sessionInfo[vin] && self.sessionInfo[vin].client_id && self.sessionInfo[vin].client_id !== payload.clientId) {
         log(0, 'client ID changed since last login, a new authorization will be required');
         self.sessionInfo[vin] = {};
@@ -179,8 +222,11 @@ module.exports = NodeHelper.create({
     const res = await getTelematicData(this, vin);
     if (!res || !res.data || !res.data.telematicData) {
       log(0, 'no telematic data received, nothing sent to module');
+      const reason = lastApiError ? 'BMW connection failed: ' + lastApiError : 'No data from BMW yet, see MagicMirror log.';
       if (!this.bmwInfo[vin] || !this.bmwInfo[vin].updateTime)
-        this.sendSocketNotification("MMM-BMWCARDATA-RESPONSE" + payload.instanceId, {error: 'No data from BMW yet, see MagicMirror log.'});
+        this.sendSocketNotification("MMM-BMWCARDATA-RESPONSE" + payload.instanceId, {error: reason});
+      else if (lastApiError)
+        sendError(this, reason);
       return;
     }
     log(1, 'telematic data: ' + JSON.stringify(res.data));
@@ -325,9 +371,21 @@ async function buildExtended(self, vin, t, info) {
   self.cache[vin] = self.cache[vin] || {};
 
   // energy / battery
-  ext.avgConsumption = num(t, "vehicle.drivetrain.avgElectricRangeConsumption");
-  ext.avgConsumptionUnit = entry(t, "vehicle.drivetrain.avgElectricRangeConsumption").unit || null;
   ext.maxEnergy = round(num(t, "vehicle.drivetrain.batteryManagement.maxEnergy"), 1);
+  // BMW sends 999.99976 (no unit) as "not available" on some models (e.g. iX3 Neue Klasse); accept only plausible values
+  const bmwAvg = numInRange(t, "vehicle.drivetrain.avgElectricRangeConsumption", 0.1, 100);
+  const calc = updateConsumption(self, vin, cfg, info.mileage, info.chargingLevelHv, ext.maxEnergy);
+  if (bmwAvg !== null && cfg.consumptionSource !== 'calculated') {
+    ext.avgConsumption = round(bmwAvg, 1);
+    ext.avgConsumptionUnit = entry(t, "vehicle.drivetrain.avgElectricRangeConsumption").unit || null;
+    ext.avgConsumptionCalculated = false;
+  } else {
+    ext.avgConsumption = calc.value;
+    ext.avgConsumptionUnit = 'kWh/100km';
+    ext.avgConsumptionCalculated = true;
+    ext.consumptionKmTracked = calc.km;
+    ext.consumptionKmNeeded = calc.value === null ? Math.max(0, Math.ceil((cfg.consumptionMinKm || 20) - calc.km)) : 0;
+  }
   ext.stateOfHealth = num(t, "vehicle.powertrain.electric.battery.stateOfHealth.displayed");
   ext.batteryPreconditioning = val(t, "vehicle.powertrain.electric.battery.preconditioning.state");
 
@@ -365,8 +423,8 @@ async function buildExtended(self, vin, t, info) {
     endTime: tripEndTime,
     distance: trip.distance !== undefined ? trip.distance : null,
     endSoc: num(t, "vehicle.trip.segment.end.drivetrain.batteryManagement.hvSoc"),
-    recuperation: round(num(t, "vehicle.trip.segment.accumulated.drivetrain.electricEngine.recuperationTotal"), 1),
-    comfortEnergy: round(num(t, "vehicle.trip.segment.accumulated.drivetrain.electricEngine.energyConsumptionComfort"), 1),
+    recuperation: round(numInRange(t, "vehicle.trip.segment.accumulated.drivetrain.electricEngine.recuperationTotal", 0, 100), 1),
+    comfortEnergy: round(numInRange(t, "vehicle.trip.segment.accumulated.drivetrain.electricEngine.energyConsumptionComfort", 0, 100), 1),
     ecoPro: round(num(t, "vehicle.trip.segment.accumulated.drivetrain.transmission.setting.fractionDriveEcoPro"), 0),
     accelStars: round(num(t, "vehicle.trip.segment.accumulated.acceleration.starsAverage"), 1),
     brakeStars: round(num(t, "vehicle.trip.segment.accumulated.chassis.brake.starsAverage"), 1)
@@ -411,6 +469,46 @@ function num(t, key) {
   if (v === null) return null;
   const n = Number(v);
   return isNaN(n) ? null : n;
+}
+
+function numInRange(t, key, min, max) {
+  const n = num(t, key);
+  return (n === null || n < min || n > max) ? null : n;
+}
+
+// Rolling average consumption computed from SoC drop x usable capacity over driven km.
+// Only intervals where the car moved count (parked drain is ignored); a SoC increase (charging) resets the baseline.
+// Segments telescope, so the 1 % SoC resolution averages out over the window.
+function updateConsumption(self, vin, cfg, odo, soc, maxEnergy) {
+  self.cache[vin] = self.cache[vin] || {};
+  const c = self.cache[vin].consumption || {segments: []};
+  const windowKm = cfg.consumptionWindowKm || 300;
+  const minKm = cfg.consumptionMinKm || 20;
+  if (odo !== null && soc !== null && maxEnergy) {
+    if (c.baseOdo === undefined || c.baseSoc === undefined || odo < c.baseOdo) {
+      c.baseOdo = odo; c.baseSoc = soc;
+    } else if (soc > c.baseSoc) {
+      c.baseOdo = odo; c.baseSoc = soc;           // charged in between: start a new baseline
+    } else if (odo > c.baseOdo) {
+      c.segments.push({km: odo - c.baseOdo, kwh: (c.baseSoc - soc) / 100 * maxEnergy, at: Date.now()});
+      c.baseOdo = odo; c.baseSoc = soc;
+    } else if (soc < c.baseSoc) {
+      c.baseSoc = soc;                            // drain while parked: not counted
+    }
+    // keep only the most recent `windowKm` kilometres
+    let km = 0;
+    for (var i = c.segments.length - 1; i >= 0; i--) {
+      km += c.segments[i].km;
+      if (km > windowKm) { c.segments = c.segments.slice(i); break; }
+    }
+    self.cache[vin].consumption = c;
+    saveCache(self);
+  }
+  const totKm = c.segments.reduce(function (a, x) { return a + x.km; }, 0);
+  const totKwh = c.segments.reduce(function (a, x) { return a + x.kwh; }, 0);
+  let value = (totKm >= minKm) ? round(totKwh / totKm * 100, 1) : null;
+  if (value !== null && (value <= 0 || value > 100)) value = null;
+  return {value: value, km: round(totKm, 1)};
 }
 
 function firstNum(t, keys) {
@@ -656,10 +754,10 @@ async function getVehicleImage(self, vin) {
     return {data: downloadPath};
   }
   const token = await getAccessToken(self, vin);
-  const res = await fetchFn(bmwApiRoutes.readVehicleData.url + '/' + vin + '/image', {
+  const res = await fetchFn(bmwApiRoutes.readVehicleData.url + '/' + vin + '/image', fetchOptions({
     method: 'GET',
     headers: {Accept: '*/*', 'x-version': 'v1', Authorization: 'Bearer ' + token.data}
-  });
+  }));
   if (res.status !== 200) {
     log(0, 'vehicle image not available (status ' + res.status + ')');
     return;
@@ -681,7 +779,8 @@ async function bmwApiCall(self, vin, route, endpoint, body) {
         return {status: 0, data: null, error: 'no access token'};
       headers.Authorization = 'Bearer ' + token.data;
     }
-    const res = await fetchFn(fullRoute, {method: route.type, headers: headers, body: body});
+    const res = await fetchFn(fullRoute, fetchOptions({method: route.type, headers: headers, body: body}));
+    lastApiError = null;
     log(1, 'status: ' + res.status);
     const contentType = res.headers.get('content-type') || '';
     let parsed = null;
@@ -698,6 +797,7 @@ async function bmwApiCall(self, vin, route, endpoint, body) {
     return {status: res.status, data: parsed};
   } catch (e) {
     log(0, `BMW API call error: ${e.message}`);
+    lastApiError = e.message;
     return {status: 0, data: null, error: e.message};
   }
 }
