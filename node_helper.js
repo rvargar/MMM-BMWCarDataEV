@@ -19,7 +19,47 @@ try {
   Log = console;
 }
 
-const fetchFn = (typeof fetch === "function") ? fetch : require("node-fetch");
+const usingNodeFetch = (typeof fetch !== "function");
+const fetchFn = usingNodeFetch ? require("node-fetch") : fetch;
+const https = require("https");
+
+// Old Node versions (e.g. Node 10 in MagicMirror 2.9 / Electron 3) carry a 2018 root-certificate list.
+// When BMW moves its servers to a newer root CA, TLS fails with "self signed certificate in certificate chain".
+// We therefore verify BMW's servers against an up-to-date Mozilla bundle shipped with the module
+// (certs/cacert.pem), plus the OS bundle and an optional user-supplied file (config option caFile).
+const caCandidates = [path.join(__dirname, 'certs', 'cacert.pem'), '/etc/ssl/certs/ca-certificates.crt'];
+var tlsAgent = null;
+var lastApiError = null;
+
+function buildTlsAgent(extraCaFile) {
+  if (!usingNodeFetch) return null; // built-in fetch (Node 18+) has a current root store
+  const files = extraCaFile ? caCandidates.concat([extraCaFile]) : caCandidates;
+  let ca = '', used = [];
+  files.forEach(function (f) {
+    try {
+      if (fs.existsSync(f)) { ca += fs.readFileSync(f, 'utf8') + '\n'; used.push(f); }
+    } catch (e) {
+      log(0, 'could not read CA file ' + f + ': ' + e.message);
+    }
+  });
+  if (!ca) {
+    log(0, 'no CA bundle found, using Node default root certificates');
+    return null;
+  }
+  try {
+    const agent = new https.Agent({ca: ca});
+    log(1, 'TLS: verifying BMW servers with CA bundle(s): ' + used.join(', '));
+    return agent;
+  } catch (e) {
+    log(0, 'could not load CA bundle(s), using Node default root certificates: ' + e.message);
+    return null;
+  }
+}
+
+function fetchOptions(opts) {
+  if (tlsAgent) opts.agent = tlsAgent;
+  return opts;
+}
 
 var loggingLevel = 0; // 0: critical, 1: normal, 2: detailed
 
@@ -117,6 +157,7 @@ function saveSession(self) {
 module.exports = NodeHelper.create({
   start: function () {
     log(0, "Starting node_helper for module: " + this.name);
+    tlsAgent = buildTlsAgent();
     this.sessionInfo = {};
     this.config = {};
     this.bmwInfo = {};
@@ -149,6 +190,8 @@ module.exports = NodeHelper.create({
       self.config[vin] = payload;
       if (payload.loggingLevel !== undefined)
         loggingLevel = payload.loggingLevel;
+      if (payload.caFile)
+        tlsAgent = buildTlsAgent(payload.caFile);
       if (self.sessionInfo[vin] && self.sessionInfo[vin].client_id && self.sessionInfo[vin].client_id !== payload.clientId) {
         log(0, 'client ID changed since last login, a new authorization will be required');
         self.sessionInfo[vin] = {};
@@ -179,8 +222,11 @@ module.exports = NodeHelper.create({
     const res = await getTelematicData(this, vin);
     if (!res || !res.data || !res.data.telematicData) {
       log(0, 'no telematic data received, nothing sent to module');
+      const reason = lastApiError ? 'BMW connection failed: ' + lastApiError : 'No data from BMW yet, see MagicMirror log.';
       if (!this.bmwInfo[vin] || !this.bmwInfo[vin].updateTime)
-        this.sendSocketNotification("MMM-BMWCARDATA-RESPONSE" + payload.instanceId, {error: 'No data from BMW yet, see MagicMirror log.'});
+        this.sendSocketNotification("MMM-BMWCARDATA-RESPONSE" + payload.instanceId, {error: reason});
+      else if (lastApiError)
+        sendError(this, reason);
       return;
     }
     log(1, 'telematic data: ' + JSON.stringify(res.data));
@@ -708,10 +754,10 @@ async function getVehicleImage(self, vin) {
     return {data: downloadPath};
   }
   const token = await getAccessToken(self, vin);
-  const res = await fetchFn(bmwApiRoutes.readVehicleData.url + '/' + vin + '/image', {
+  const res = await fetchFn(bmwApiRoutes.readVehicleData.url + '/' + vin + '/image', fetchOptions({
     method: 'GET',
     headers: {Accept: '*/*', 'x-version': 'v1', Authorization: 'Bearer ' + token.data}
-  });
+  }));
   if (res.status !== 200) {
     log(0, 'vehicle image not available (status ' + res.status + ')');
     return;
@@ -733,7 +779,8 @@ async function bmwApiCall(self, vin, route, endpoint, body) {
         return {status: 0, data: null, error: 'no access token'};
       headers.Authorization = 'Bearer ' + token.data;
     }
-    const res = await fetchFn(fullRoute, {method: route.type, headers: headers, body: body});
+    const res = await fetchFn(fullRoute, fetchOptions({method: route.type, headers: headers, body: body}));
+    lastApiError = null;
     log(1, 'status: ' + res.status);
     const contentType = res.headers.get('content-type') || '';
     let parsed = null;
@@ -750,6 +797,7 @@ async function bmwApiCall(self, vin, route, endpoint, body) {
     return {status: res.status, data: parsed};
   } catch (e) {
     log(0, `BMW API call error: ${e.message}`);
+    lastApiError = e.message;
     return {status: 0, data: null, error: e.message};
   }
 }
